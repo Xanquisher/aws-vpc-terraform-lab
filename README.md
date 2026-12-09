@@ -1,6 +1,55 @@
-# AWS VPC Terraform Lab: a production-style web tier
+# AWS VPC Terraform Lab: a Production-Style Web Setup
 
-Terraform code for a two-AZ AWS environment: a VPC with public and private subnets, an internet gateway and NAT, an Application Load Balancer, an Auto Scaling group of app servers in private subnets, a bastion host, chained least-privilege security groups, VPC flow logs, scaling policy and CloudWatch alarms. It is tested offline without an AWS account (security scan plus a real apply and destroy against a mock AWS API), and five lessons take you from the network design to a real deployment.
+Describe a secure, self-repairing website setup on Amazon Web Services (AWS) as code with Terraform. You can test the whole thing on your own computer first, with no AWS account and no cost, then deploy it for real if you want to.
+
+## Table of contents
+
+1. [Overview](#1-overview)
+2. [What you will learn](#2-what-you-will-learn)
+3. [What you will build](#3-what-you-will-build)
+4. [Prerequisites](#4-prerequisites)
+5. [Quick start](#5-quick-start)
+6. [The lessons](#6-the-lessons)
+7. [How to know it works](#7-how-to-know-it-works)
+8. [Project layout](#8-project-layout)
+9. [Key terms in plain words](#9-key-terms-in-plain-words)
+10. [Problems found while testing](#10-problems-found-while-testing)
+11. [Limits of this project](#11-limits-of-this-project)
+12. [Cleaning up](#12-cleaning-up)
+13. [License](#13-license)
+
+## 1. Overview
+
+### The story
+A company wants to put a web application on the internet. The rules are:
+
+- Visitors can reach it from the internet, but the servers that run it are **never directly exposed**.
+- If one data center building fails, the site **stays up**.
+- If a server dies or gets busy, the system **replaces or adds servers by itself**.
+- Staff can log in for maintenance only from **one trusted address**, and only through one guarded entry point.
+- The whole setup can be **created and destroyed from code** in minutes, so it is repeatable.
+- Someone is **alerted** when something goes wrong.
+
+This project is that setup, written in Terraform, with the testing and safety checks a real team would put around infrastructure code.
+
+### What is Terraform?
+Terraform lets you write down what you want in text files ("I want a network, two servers and a load balancer") and then builds exactly that. Run it again and it only changes what is different. Run `terraform destroy` and it removes everything it built.
+
+### An important honest note
+This code has been **tested against a mock of AWS** (a pretend AWS running on your computer) and scanned for security problems. It has **not been run on a real AWS account yet**. Lesson 4 shows how to do that if you want to.
+
+## 2. What you will learn
+
+- How an AWS network is laid out: VPC, public and private subnets, internet gateway, NAT gateway, route tables
+- How to spread a system over two Availability Zones (separate data center buildings)
+- How a load balancer, an Auto Scaling group and health checks work together
+- How security groups can be chained so each layer only talks to the layer next to it
+- How to keep servers private and log in only through a bastion host
+- How to write Terraform: variables, outputs, modules, and checks on the values people enter
+- How to test infrastructure code without paying for it
+- How to scan infrastructure code for security mistakes
+
+## 3. What you will build
 
 ```mermaid
 flowchart TB
@@ -9,89 +58,169 @@ flowchart TB
       IGW[Internet gateway]
       subgraph Public["Public subnets"]
         ALB["Application Load Balancer<br/>HTTP 80 (HTTPS optional)"]
-        Bastion["Bastion host<br/>SSH from admin IP only"]
+        Bastion["Bastion host<br/>SSH from the admin IP only"]
         NAT["NAT gateway"]
       end
       subgraph Private["Private subnets"]
-        ASG["Auto Scaling group<br/>2-4 app servers<br/>Docker, no public IP"]
+        ASG["Auto Scaling group<br/>2 to 4 app servers<br/>Docker, no public address"]
       end
       Logs["VPC flow logs -> CloudWatch"]
       Alarms["CloudWatch alarms -> SNS (encrypted)"]
     end
     Internet --> IGW --> ALB
     Internet -- "SSH 22 (your IP only)" --> Bastion
-    ALB -- "HTTP 80 (from ALB SG only)" --> ASG
+    ALB -- "HTTP 80 (from the load balancer only)" --> ASG
     Bastion -- "SSH 22" --> ASG
     ASG -- "outbound only" --> NAT --> IGW
-    ASG -. "CPU target 50%" .-> ASG
+    ASG -. "keeps CPU near 50%" .-> ASG
 ```
 
-## Problem / scenario
-A company needs a web application reachable from the internet whose servers are never directly exposed, that survives the loss of a data center, repairs and scales itself, and can be created and destroyed from code. This project is that environment, with the testing and guardrails a team would expect around infrastructure code.
+| Piece | What it does |
+|---|---|
+| **VPC** | Your own private network inside AWS. |
+| **Public subnets** | The part of the network that is reachable from the internet. Holds the load balancer, the bastion and the NAT gateway. |
+| **Private subnets** | The hidden part. The app servers live here and have no public address. |
+| **Load balancer** | The front door. Spreads visitors across the app servers and checks which are healthy. |
+| **Auto Scaling group** | Keeps 2 to 4 app servers running, replaces broken ones and adds more when busy. |
+| **Bastion host** | The one guarded machine staff use to reach the private servers. |
+| **NAT gateway** | Lets the private servers reach out to the internet (for updates) without letting the internet reach in. |
+| **Flow logs, alarms and alerts** | Record network activity, watch for unhealthy servers and errors, and send an encrypted notification. |
 
-## What this project contains
-| Part | Where | What it shows |
-|---|---|---|
-| Network | `modules/network` | VPC, subnets carved with `cidrsubnet()`, IGW, NAT (optional), route tables, locked-down default SG, flow logs |
-| Application tier | `modules/app` | ALB, target group with health checks, Auto Scaling group, target-tracking scaling, launch template, bastion, IAM instance profile |
-| Security | SGs, launch template | SG-to-SG rules, SSH only from one IP and only through the bastion, IMDSv2 only, encrypted volumes, KMS-encrypted alert topic, input validation that refuses `0.0.0.0/0` for SSH |
-| Observability | `modules/app` | Flow logs, unhealthy-host and 5xx alarms, SNS notifications |
-| Guardrails | `variables.tf` | Validation blocks, default tags on every resource |
-| Offline testing | `scripts/test-with-moto.sh` | fmt, validate, real apply/idempotency/destroy against the moto mock |
-| Security scan | Trivy | Static scan: 0 findings, with justified exceptions written next to the code |
-| Lessons | `lessons/01..05` | AWS network concepts, Terraform, offline testing, real deployment, hardening and next steps |
+## 4. Prerequisites
 
-## How to reproduce
-**Offline (no AWS account, no cost):** needs Docker and Terraform 1.6+.
+### To test offline (free, no AWS account)
+| Software | Why you need it |
+|---|---|
+| Docker | Runs the mock AWS and the security scanner |
+| Terraform 1.6 or newer | Reads the code and builds the setup |
+| Git | Downloads this project |
+
+### To deploy for real (optional)
+- An AWS account you control, and access keys kept in **environment variables only** (never stored in files in this project).
+- An SSH public key.
+- **Cost warning:** about 0.07 US dollars per hour while it runs (load balancer and NAT gateway), plus three small `t3.micro` servers. Always destroy it when you finish.
+
+### What you should already know
+Basic terminal use. The lessons explain AWS networking and Terraform from the beginning.
+
+## 5. Quick start
+
+### Test offline (free)
+
 ```bash
 git clone https://github.com/Xanquisher/aws-vpc-terraform-lab.git
 cd aws-vpc-terraform-lab
-bash scripts/test-with-moto.sh                       # starts the moto mock, applies, checks, destroys
-docker run --rm -v "$PWD":/src aquasec/trivy:latest config /src     # static security scan
+
+bash scripts/test-with-moto.sh
+docker run --rm -v "$PWD":/src aquasec/trivy:latest config /src
 ```
 
-**On real AWS** (a KodeKloud AWS playground or your own account): follow [lessons/04-deploy-for-real.md](lessons/04-deploy-for-real.md). In short:
+The first command starts a mock AWS, builds everything on it, checks it and tears it down. The second scans the code for security problems.
+
+### Deploy on real AWS (optional)
+
+Follow [lessons/04-deploy-for-real.md](lessons/04-deploy-for-real.md). In short:
+
 ```bash
-cp terraform.tfvars.example terraform.tfvars        # set admin_cidr (your IP /32) and ssh_public_key
-terraform init && terraform plan -out=tfplan && terraform apply tfplan
-curl http://$(terraform output -raw alb_dns_name)/  # after 3-5 minutes
-terraform destroy                                   # always, when finished
-```
-Credentials come from environment variables only, never from files in this repo. **Cost:** about 0.07 USD per hour with the NAT gateway and load balancer, plus three t3.micro instances; destroy when you are done.
-
-## Results / verification
-What was actually run (no AWS account involved):
-
-```
-bash scripts/test-with-moto.sh      11 passed, 0 failed
-  terraform fmt clean, init, validate
-  terraform apply against the moto mock API: succeeds, 49 resources in state
-  outputs present (load balancer DNS name, bastion public IP), 2 public + 2 private subnets
-  a second plan adds and destroys nothing
-  terraform destroy: succeeds, state is empty
-
-Trivy static scan                   0 findings (MEDIUM, HIGH, CRITICAL)
-  fixed: optional HTTPS with redirect, KMS-encrypted alert topic
-  accepted, each with a written reason next to the code: public load balancer, outbound 80/443 for
-  package installs (3 rules), plain HTTP when no certificate is supplied, default log-group encryption
+cp terraform.tfvars.example terraform.tfvars     # set admin_cidr (your IP /32) and ssh_public_key
+terraform init
+terraform plan -out=tfplan
+terraform apply tfplan
+curl http://$(terraform output -raw alb_dns_name)/    # after 3 to 5 minutes
+terraform destroy                                      # always, when finished
 ```
 
-The mock cannot prove runtime behaviour: instances starting, health checks passing, the NAT path, scaling, and a plan that is completely empty on a second run (the mock reports 7 harmless in-place differences, see `docs/troubleshooting.md`). Lesson 4 is how to confirm those on real AWS, and this README will be updated with the outcome.
+### Two ways to use this project
+| If you want to... | Do this |
+|---|---|
+| **Learn** | Follow the [lessons](lessons/) in order. |
+| **See the result without any cost** | Run the offline test above. |
 
-## What I learned
-- A mock AWS (moto) is a cheap way to test that Terraform code is valid and its parts fit together, and it found real issues: a managed IAM policy that the mock does not contain, an invalid placeholder SSH key, and an Auto Scaling group that waits 10 minutes for health checks that a mock can never pass.
-- Security scanning found five issues on the first pass. Fixed: optional HTTPS with redirect, an encrypted alert topic (using its own KMS key, because CloudWatch cannot publish to a topic encrypted with the AWS-managed key). Accepted with written justification: public load balancer, outbound 80/443 for package installs, plain HTTP when no domain exists, default log-group encryption.
-- Input validation can be a security control: the variable for the SSH source refuses `0.0.0.0/0`.
-- Looking up the AMI through the public SSM parameter avoids hard-coded AMI IDs that go stale.
+## 6. The lessons
 
-## Not covered / honest limits
-- **Not yet applied on real AWS.** Everything above is validated, scanned and applied against a mock. The real behaviour of instances, health checks, the NAT path and scaling is described in lesson 4 for you to verify. Treat anything not confirmed there as untested.
-- The app servers run a public demo container (`nginxdemos/hello`), not the shop application from the Docker and Kubernetes project. Deploying that app (ECR plus ECS or EKS) is a next step.
-- One NAT gateway (cost), local Terraform state (no S3 backend), no WAF, no HTTPS unless you supply a certificate, SSH keys instead of Session Manager only.
-- No multi-environment layout or CI pipeline for Terraform.
+| # | Lesson | What you do |
+|---|---|---|
+| 1 | AWS networking concepts | Learn VPCs, subnets, gateways and security groups |
+| 2 | Terraform basics | Learn how the code is organised and how Terraform works |
+| 3 | Test without AWS | Run the mock and the security scan |
+| 4 | Deploy for real | Build it on a real account and tear it down again |
+| 5 | Hardening and next steps | See what was secured and what comes next |
 
-## Notes
-The code is tested by the scripts above and validated against a mock AWS, not a real account. All IP addresses and account details in examples are placeholders.
+## 7. How to know it works
 
-## License
+Everything below was run **without an AWS account**.
+
+**The offline test (`scripts/test-with-moto.sh`): 11 passed, 0 failed.**
+- The code is formatted correctly and valid.
+- Terraform built everything on the mock AWS, creating 49 resources.
+- The expected results exist: a load balancer address, a bastion public address, 2 public and 2 private subnets.
+- Running the plan a second time adds and destroys nothing.
+- `terraform destroy` removed everything and left the state empty.
+
+**The security scan (Trivy): 0 findings** at medium, high or critical level.
+- Fixed: optional HTTPS with redirect, and an encrypted alert topic.
+- Accepted, each with a written reason next to the code: a public load balancer (it is meant to be public), outbound web access for installing packages, plain HTTP when no certificate is supplied, and default log-group encryption.
+
+**What a mock cannot prove.** It cannot show that servers really start, that health checks pass, that the NAT path works, that scaling works, or that the second plan is completely empty. (On the mock, the second plan lists 7 harmless in-place differences, explained in `docs/troubleshooting.md`.) Lesson 4 is how to confirm these on real AWS.
+
+## 8. Project layout
+
+| Where | What is in it |
+|---|---|
+| `versions.tf`, `variables.tf`, `main.tf`, `outputs.tf` | The main Terraform files: settings, inputs, what to build and what to print |
+| `terraform.tfvars.example` | A template for your own values |
+| `modules/network/` | The network: VPC, subnets, gateways, route tables, flow logs |
+| `modules/app/` | The application tier: load balancer, servers, scaling, bastion, alarms, security groups |
+| `scripts/test-with-moto.sh` | The offline test |
+| `lessons/` | Five lessons |
+| `docs/troubleshooting.md` | The log of problems found and fixed |
+
+## 9. Key terms in plain words
+
+| Term | What it means |
+|---|---|
+| **AWS** | Amazon's cloud: rented computers and services you control from code or a website. |
+| **Terraform** | A tool that builds infrastructure from text files. |
+| **VPC** | A private network of your own inside AWS. |
+| **Subnet** | A section of the network. Public ones face the internet, private ones do not. |
+| **Availability Zone (AZ)** | A separate data center building in the same region. Using two protects you if one fails. |
+| **Internet gateway** | The door between your VPC and the internet. |
+| **NAT gateway** | A one-way door that lets private servers reach out but blocks the internet from reaching in. |
+| **Security group** | A firewall around a server. Here they are chained, so each only accepts traffic from the layer before it. |
+| **Load balancer** | Spreads visitors across several servers and skips unhealthy ones. |
+| **Auto Scaling group** | Keeps the right number of servers running and replaces broken ones. |
+| **Bastion host** | The one guarded machine used to log in to private servers. |
+| **IMDSv2** | A safer way for a server to read its own details, which blocks a common attack. |
+| **CloudWatch / SNS** | AWS services for alarms and for sending notifications. |
+| **KMS** | AWS service for encryption keys. |
+| **Mock (moto)** | A pretend AWS that runs on your computer, for testing. |
+| **Trivy** | A scanner that finds security mistakes in code. |
+| **Module** | A reusable bundle of Terraform code. |
+
+## 10. Problems found while testing
+
+These real problems came up while the project was built. More detail is in [docs/troubleshooting.md](docs/troubleshooting.md).
+
+- **A mock is a cheap way to find real mistakes.** It found a managed policy the mock does not include, an invalid placeholder SSH key, and a scaling group that waits 10 minutes for health checks a mock can never pass.
+- **The security scan found five issues on the first pass.** Some were fixed (optional HTTPS, an encrypted alert topic with its own key because CloudWatch cannot publish to a topic encrypted with the AWS-managed key). The rest were accepted with a written reason.
+- **Input checks can be a security control.** The variable for the SSH source refuses `0.0.0.0/0`, which would open SSH to the whole internet.
+- **Looking up the server image through a public AWS setting** avoids hard-coded image IDs that go out of date.
+
+## 11. Limits of this project
+
+- **Not yet applied on real AWS.** Everything is validated, scanned and applied against a mock only. Treat anything not confirmed in lesson 4 as untested.
+- The app servers run a public demo container (`nginxdemos/hello`), not the shop from the Docker and Kubernetes project.
+- One NAT gateway (to save cost), Terraform state kept locally, no web application firewall, no HTTPS unless you supply a certificate.
+- No separate environments and no automatic pipeline for the Terraform code.
+- All IP addresses and account numbers in examples are placeholders.
+
+## 12. Cleaning up
+
+| Goal | Command |
+|---|---|
+| Remove everything built on real AWS | `terraform destroy` |
+| Remove the offline test containers | They are removed by the test script when it finishes. |
+
+## 13. License
+
 MIT. See [LICENSE](LICENSE).
