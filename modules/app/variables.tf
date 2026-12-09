@@ -1,0 +1,13 @@
+variable "name" { type = string }
+variable "vpc_id" { type = string }
+variable "public_subnet_ids" { type = list(string) }
+variable "private_subnet_ids" { type = list(string) }
+variable "admin_cidr" { type = string }
+variable "ssh_public_key" { type = string }
+variable "instance_type" { type = string }
+variable "min_size" { type = number }
+variable "max_size" { type = number }
+variable "alarm_email" { type = string }
+variable "enable_ssm" { type = bool }
+variable "certificate_arn" { type = string }
+variable "wait_for_capacity" { type = string }

@@ -1,0 +1,27 @@
+# secrets and local state
+.env
+*.pem
+*.key
+*.tfstate
+*.tfstate.*
+.terraform/
+credentials*
+# python / node
+.venv/
+venv/
+__pycache__/
+node_modules/
+# os / editors
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+# logs / temp
+*.log
+.tmp/
+*.tfvars
+!terraform.tfvars.example
+.terraform/
+*.tfplan
+crash.log
+.moto-*
